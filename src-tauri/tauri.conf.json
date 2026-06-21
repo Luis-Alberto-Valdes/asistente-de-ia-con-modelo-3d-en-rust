@@ -11,10 +11,26 @@
   },
   "app": {
     "windows": [
+{
+        "label": "main",
+        "title": "Asistente IA",
+        "width": 500,
+        "height": 600,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "resizable": true,
+        "url": "/#/avatar"
+      },
       {
-        "title": "asistente",
+        "label": "configuracion",
+        "title": "Panel de Configuración",
         "width": 800,
-        "height": 600
+        "height": 600,
+        "decorations": true,
+        "resizable": true,
+        "visible": true,
+        "url": "/#/configuracion"
       }
     ],
     "security": {
