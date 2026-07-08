@@ -5,6 +5,7 @@ import Panel from './ventanas/panel de configuracion/panel'
 import Asistente from './ventanas/asistente/asistente'
 import Permisos from './components/panel de configuracion/permisos/permisos'
 import Configuracion from './components/panel de configuracion/configuracion/configuracion'
+import AsistenteVoz from './components/panel de configuracion/prueba'
 
 const router = createHashRouter([
   {
@@ -13,7 +14,7 @@ const router = createHashRouter([
     children: [
       { index: true, element: <Permisos /> },
       { path: 'permisos', element: <Permisos /> },
-      { path: 'configuracion', element: <Configuracion /> }
+      { path: 'configuracion', element: <AsistenteVoz /> }
     ],
   },
   { path: '/avatar', element: <Asistente /> },
