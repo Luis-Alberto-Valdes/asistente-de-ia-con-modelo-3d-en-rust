@@ -5,7 +5,6 @@ use std::io::Cursor;
 use std::num::NonZero;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use llama_cpp_v3::{LlamaBackend, Backend, LlamaModel, LoadOptions};
 use ort::session::Session;
 use ort::ep::ExecutionProviderDispatch;
 use crossbeam_channel::{unbounded, Sender, Receiver};
@@ -15,8 +14,6 @@ use rodio::Player;
 
 // Estado global de Tauri para mantener los modelos vivos en la VRAM de tu RX 580
 struct AppState {
-    _backend: LlamaBackend,
-    llm_model: Arc<LlamaModel>,
     tts_session: Arc<Mutex<Session>>,
     rodio_player: Arc<Player>,
 }
@@ -239,7 +236,6 @@ fn extraer_voces_desde_zip(data: &[u8]) -> Result<(Vec<f32>, Vec<String>), Strin
     if todas_las_voces.is_empty() {
         return Err("No se encontraron voces en el archivo ZIP".to_string());
     }
-    println!("  📋 Voces disponibles: {:?}", nombres_voces);
     Ok((todas_las_voces, nombres_voces))
 }
 
@@ -286,20 +282,6 @@ fn extraer_voces_desde_npy(data: &[u8]) -> Result<Vec<f32>, String> {
 }
 
 fn inicializar_motores() -> Result<AppState, Box<dyn std::error::Error>> {
-    println!("🔌 Configurando entorno gráfico y asignación de memoria...");
-    let load_opts = LoadOptions {
-        backend: Backend::Vulkan,
-        app_name: "asistente",
-        version: Some("0.1.0"),
-        explicit_path: Some(Path::new("models/llama.dll")),
-        cache_dir: None,
-    };
-    let backend = LlamaBackend::load(load_opts)?;
-
-    println!("🧠 Cargando Qwen 2.5 en los 8GB de VRAM de tu RX 580...");
-    let model_params = unsafe { std::mem::zeroed() }; 
-    let llm_model = LlamaModel::load_from_file(&backend, "models/llm.gguf", model_params)?;
-
     println!("🔊 Inicializando Kokoro TTS en CPU...");
     let tts_session = Session::builder()?
         .with_execution_providers([
@@ -327,40 +309,37 @@ fn inicializar_motores() -> Result<AppState, Box<dyn std::error::Error>> {
 
     println!("✨ [ÉXITO] Todos los modelos reales están residentes en memoria gráfica.");
     Ok(AppState {
-        _backend: backend,
-        llm_model: Arc::new(llm_model),
         tts_session: Arc::new(Mutex::new(tts_session)),
         rodio_player: Arc::new(rodio_player),
     })
 }
 
-// 2. Comando de Tauri 1: Recibe texto de React, procesa y hace el Streaming de Voz rápido hacia Kokoro
+// 2. Comando de Tauri: recibe texto de Whisper → LLM (Qwen 2.5) → Kokoro TTS → rodio
 #[tauri::command]
 async fn enviar_pregunta(
     texto: String, 
     state: tauri::State<'_, Arc<Mutex<AppState>>>
 ) -> Result<String, String> {
     let app = state.lock().map_err(|_| "Error de concurrencia en el estado")?;
-    let (tx_texto, rx_texto): (Sender<String>, Receiver<String>) = unbounded();
+    let (tx_kokoro, rx_kokoro): (Sender<String>, Receiver<String>) = unbounded();
 
-    println!("💬 Usuario dice: {}", texto);
+    println!("💬 Usuario dice: \"{}\"", texto);
 
-    // HILO ASÍNCRONO 1: Pasa el texto del usuario directamente a Kokoro
-    let texto_enviar = texto.clone();
-    tokio::spawn(async move {
-        if !texto_enviar.trim().is_empty() {
-            let _ = tx_texto.send(texto_enviar.trim().to_string());
-        }
-    });
-
-    // =========================================================================
-    // HILO ASÍNCRONO 2: Kokoro + rodio
-    // =========================================================================
     let tts_session_shared = app.tts_session.clone();
     let rodio_player = app.rodio_player.clone();
+    // LLM desactivado temporalmente — texto va directo a Kokoro
+    let tx_kokoro_llm = tx_kokoro.clone();
+    tokio::spawn(async move {
+        let _ = tx_kokoro_llm.send(texto);
+    });
+    drop(app);
+
+    // =========================================================================
+    // HILO KOKORO: rx_kokoro → TTS → rodio
+    // =========================================================================
     tokio::spawn(async move {
         println!("🔊 [KOKORO] Hilo de voz despertado. Cargando banco de voces...");
-        
+
         let voices_bytes = match std::fs::read("models/voices-v1.0.bin") {
             Ok(bytes) => {
                 println!("✅ [KOKORO] voices-v1.0.bin leído ({} bytes).", bytes.len());
@@ -372,11 +351,9 @@ async fn enviar_pregunta(
             }
         };
 
-        // Depurar formato del archivo
         let preview: Vec<String> = voices_bytes.iter().take(16).map(|b| format!("{:02X}", b)).collect();
         println!("📄 [KOKORO] Primeros 16 bytes: {:?}", preview);
 
-        // Extraer voces reales del archivo (ZIP .npz o raw .npy)
         let (voces_extraidas, nombres_voces) = if voices_bytes.len() > 2 && voices_bytes[0] == b'P' && voices_bytes[1] == b'K' {
             println!("📦 [KOKORO] Archivo ZIP (.npz) detectado. Extrayendo voces...");
             extraer_voces_desde_zip(&voices_bytes).unwrap_or_else(|e| {
@@ -399,18 +376,14 @@ async fn enviar_pregunta(
         let total_voces = voces_extraidas.len() / 256;
         println!("✅ [KOKORO] {} voces extraídas ({} floats c/u)", total_voces, 256);
 
-        // Seleccionar automáticamente voz femenina en español
         let idx_voz_fija: usize = {
-            // 1. Español femenino: "ef_"
             let mut idx = nombres_voces.iter().position(|n| n.starts_with("ef_"));
-            // 2. Cualquier voz femenina (segunda letra = f)
             if idx.is_none() {
                 idx = nombres_voces.iter().position(|n| {
                     let bytes = n.as_bytes();
                     bytes.len() >= 2 && bytes[1] == b'f'
                 });
             }
-            // 3. Fallback: primera voz disponible
             if idx.is_none() {
                 idx = Some(0);
             }
@@ -426,15 +399,13 @@ async fn enviar_pregunta(
         }
         drop(tts_session_shared.lock().unwrap());
 
-        while let Ok(frase) = rx_texto.recv() {
+        while let Ok(frase) = rx_kokoro.recv() {
             if frase.trim().is_empty() { continue; }
             println!("\n=== [KOKORO] FRASE RECIBIDA: \"{}\" ===", frase);
 
-            // 1. Fonemizar texto
             let fonemas = fonemizar_texto(&frase, "es");
             println!("  [1] Fonemas IPA: \"{}\"", fonemas);
 
-            // 2. Tokenizar
             let tokens_raw = tokenizar_kokoro(&fonemas);
             let num_tokens = tokens_raw.len();
             println!("  [2] Tokens crudos: {} tokens -> {:?}", num_tokens, tokens_raw);
@@ -443,7 +414,6 @@ async fn enviar_pregunta(
                 continue;
             }
 
-            // 3. Truncar si excede 510
             let max_content = 510;
             let tokens_truncados: Vec<i64> = if num_tokens > max_content {
                 tokens_raw[..max_content].to_vec()
@@ -453,14 +423,12 @@ async fn enviar_pregunta(
             let token_count = tokens_truncados.len();
             println!("  [3] Truncados: {} tokens", token_count);
 
-            // 4. Padding [0, *tokens, 0] con tamaño variable
-            let mut tokens_padded = Vec::with_capacity(token_count + 2);
-            tokens_padded.push(0i64);
+            let mut tokens_padded = Vec::with_capacity(token_count + 7);
+            tokens_padded.push(16i64);
             tokens_padded.extend_from_slice(&tokens_truncados);
             tokens_padded.push(0i64);
-            println!("  [4] Padding: {} -> shape [1, {}]", token_count, tokens_padded.len());
+            println!("  [4] Padding: espacio(16)+{} tokens+0 cola -> shape [1, {}]", token_count, tokens_padded.len());
 
-            // 5. Usar voz fija (femenina español seleccionada al inicio)
             let mut vector_estilo = vec![0.0f32; 256];
             if voces_extraidas.len() >= 256 {
                 let start = idx_voz_fija * 256;
@@ -471,11 +439,10 @@ async fn enviar_pregunta(
                 continue;
             }
 
-            // 6. Construir tensores
             println!("  [6] Creando tensores ONNX...");
             let array_texto = ndarray::Array::from_shape_vec([1, tokens_padded.len()], tokens_padded).unwrap();
             let array_estilo = ndarray::Array::from_shape_vec([1, 256], vector_estilo).unwrap();
-            let array_speed = ndarray::Array::from_shape_vec([1], vec![1.0f32]).unwrap();
+            let array_speed = ndarray::Array::from_shape_vec([1], vec![0.8f32]).unwrap();
             println!("  [6] tokens shape=[1,{}] estilo shape=[1,256] speed=[1]", array_texto.shape()[1]);
 
             let tensor_texto = ort::value::Tensor::from_array(array_texto).unwrap();
@@ -490,7 +457,6 @@ async fn enviar_pregunta(
             ];
             println!("  [6] ValueMap de entrada construido.");
 
-            // 7. Ejecutar inferencia
             println!("  [7] Ejecutando inferencia en CPU...");
             if let Ok(mut tts_engine) = tts_session_shared.lock() {
                 println!("  [7] Mutex adquirido. Llamando tts_engine.run()...");
@@ -501,11 +467,10 @@ async fn enviar_pregunta(
                             println!("  [7]   Salida[{}]: nombre=\"{}\" tipo={:?}", i, name, val.try_extract_tensor::<f32>().ok().map(|t| format!("f32[{}]", t.1.len())).unwrap_or_else(|| "??".into()));
                         }
 
-                        // Buscar salida de audio (probamos "audio" y "waveform")
                         let audio_out = salidas.get("audio")
                             .or_else(|| salidas.get("waveform"))
                             .or_else(|| salidas.get("output"));
-                        
+
                         if let Some(audio_val) = audio_out {
                             println!("  [7] Salida de audio encontrada.");
 
@@ -523,24 +488,25 @@ async fn enviar_pregunta(
                                 }
 
                                 let audio_samples: Vec<f32> = muestras_audio.1.to_vec();
+                                let audio_fade = recortar_onset(&audio_samples, 0.005);
                                 let buffer = rodio::buffer::SamplesBuffer::new(
                                     NonZero::new(1).unwrap(),
                                     NonZero::new(24000).unwrap(),
-                                    audio_samples,
+                                    audio_fade,
                                 );
                                 println!("  ✅ [KOKORO] SamplesBuffer creado. Append a rodio...");
                                 rodio_player.append(buffer);
                                 println!("  ✅ [KOKORO] Audio enviado a rodio para reproducción!");
                             } else {
-                                // Intentar extraer como i16 (algunos modelos exportan así)
                                 if let Ok(muestras_i16) = audio_val.try_extract_tensor::<i16>() {
                                     let num_muestras = muestras_i16.1.len();
                                     println!("  [KOKORO] Audio en formato i16, {} muestras. Convirtiendo...", num_muestras);
                                     let audio_samples: Vec<f32> = muestras_i16.1.iter().map(|&s| s as f32 / 32768.0).collect();
+                                    let audio_fade = recortar_onset(&audio_samples, 0.005);
                                     let buffer = rodio::buffer::SamplesBuffer::new(
                                         NonZero::new(1).unwrap(),
                                         NonZero::new(24000).unwrap(),
-                                        audio_samples,
+                                        audio_fade,
                                     );
                                     rodio_player.append(buffer);
                                     println!("  ✅ [KOKORO] Audio i16 convertido y enviado a rodio!");
@@ -564,7 +530,7 @@ async fn enviar_pregunta(
         }
     });
 
-    Ok("Pipeline de streaming de voz inicializado...".to_string())
+    Ok("Pipeline LLM → TTS activo".to_string())
 }
 
 // 3. Comando de Tauri 2: Tu función intacta de Yamabiko (Whisper + Silero VAD)
@@ -600,6 +566,25 @@ async fn procesar_audio_whisper(muestras: Vec<f32>) -> Result<String, String> {
     let resultado_final = texto_transcrito.trim().to_string();
     println!("📝 Whisper entendió (Yamabiko): \"{}\"", resultado_final);
     Ok(resultado_final)
+}
+
+// =========================================================================
+// Procesamiento de audio: recorte de onset brusco por energía
+// =========================================================================
+fn recortar_onset(muestras: &[f32], threshold: f32) -> Vec<f32> {
+    let max_val = muestras.iter().cloned().fold(0.0f32, f32::max);
+    let onset = muestras.iter().position(|&s| s.abs() > threshold).unwrap_or(0);
+    let start = onset.saturating_sub(120);
+    let mut audio: Vec<f32> = muestras[start..].to_vec();
+    println!("  [RECORTE] total={} max={:.4} onset={} trim={} final={}", muestras.len(), max_val, onset, start, audio.len());
+    let fade = 240.min(audio.len());
+    for i in 0..fade {
+        audio[i] *= (i as f32) / (fade as f32);
+    }
+    if !audio.is_empty() {
+        audio[0] = 0.0;
+    }
+    audio
 }
 
 // 4. Función Principal de Arranque

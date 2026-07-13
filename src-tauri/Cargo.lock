@@ -117,6 +117,7 @@ dependencies = [
  "crossbeam-channel",
  "futures-util",
  "hound",
+ "llama-cpp-sys-v3",
  "llama-cpp-v3",
  "ndarray",
  "open",

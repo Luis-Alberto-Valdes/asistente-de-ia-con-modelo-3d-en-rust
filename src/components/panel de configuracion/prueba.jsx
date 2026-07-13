@@ -48,7 +48,7 @@ function App () {
         setTranscripcion('Filtrando y remuestreando a 16kHz...')
 
         // Unimos los fragmentos grabados en un único archivo Blob
-        const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/wav' })
+        const audioBlob = new Blob(audioChunksRef.current)
         const arrayBuffer = await audioBlob.arrayBuffer()
 
         // Remuestreamos exactamente a 16000Hz (Requisito estricto del motor Whisper)
