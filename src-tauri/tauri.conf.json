@@ -40,7 +40,7 @@
   "bundle": {
     "active": true,
     "resources": [
-      "./resources/modelos/"
+      "./models/"
     ],
     "targets": "all",
     "icon": [

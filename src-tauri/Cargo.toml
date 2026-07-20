@@ -27,17 +27,10 @@ tokio = { version = "1.52.3", features = ["full"] }
 reqwest = "0.13.4"
 tauri-plugin-http = "2.5.9"
 tauri-plugin-fs = "2.5.1"
-hound = "3.5.1"
-llama-cpp-v3 = "0.1.8"
-llama-cpp-sys-v3 = "0.1.8"
 yamabiko-whisper = "0.2.3"
 ort = { version = "2.0.0-rc.12", features = ["directml"] }
-tokenizers = "0.23.1"
 crossbeam-channel = "0.5.15"
-unicode-normalization = "0.1.25"
-futures-util = "0.3.32"
-base64 = "0.22.1"
 ndarray = "0.17.2"
 rodio = "0.22.2"
-zip = "2"
+piper-plus-g2p = "0.4.0"
 

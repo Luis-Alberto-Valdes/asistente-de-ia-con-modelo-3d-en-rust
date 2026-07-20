@@ -1,9 +1,8 @@
 // Previene que se abra la ventana negra de la consola en Windows cuando ejecutas Tauri en producción
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::io::Cursor;
+use std::collections::HashMap;
 use std::num::NonZero;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use ort::session::Session;
 use ort::ep::ExecutionProviderDispatch;
@@ -11,295 +10,55 @@ use crossbeam_channel::{unbounded, Sender, Receiver};
 use yamabiko_whisper::{OnlineAsrModel, VadModel, AsrPipeline, AudioInputConfig};
 use rodio::stream::DeviceSinkBuilder;
 use rodio::Player;
+use serde::Deserialize;
+use piper_plus_g2p::{PhonemizerRegistry, PiperEncoder, UnknownTokenMode};
+use piper_plus_g2p::spanish::SpanishPhonemizer;
 
-// Estado global de Tauri para mantener los modelos vivos en la VRAM de tu RX 580
+// =========================================================================
+// Config del modelo Piper-Plus (cargado desde config.json)
+// =========================================================================
+#[derive(Deserialize, Clone)]
+struct PiperConfig {
+    phoneme_id_map: HashMap<String, Vec<i64>>,
+    inference: InferenceConfig,
+    language_id_map: HashMap<String, i64>,
+    audio: AudioConfig,
+}
+
+#[derive(Deserialize, Clone)]
+struct InferenceConfig {
+    noise_scale: f64,
+    length_scale: f64,
+    noise_w: f64,
+}
+
+#[derive(Deserialize, Clone)]
+struct AudioConfig {
+    sample_rate: u32,
+}
+
+// Estado global de Tauri
 struct AppState {
     tts_session: Arc<Mutex<Session>>,
     rodio_player: Arc<Player>,
+    config: PiperConfig,
 }
 
-// =========================================================================
-// KOKORO PHONEMIZER: español -> IPA (espeak-ng) con fallback Spanish G2P
-// =========================================================================
-fn fonemizar_texto(texto: &str, _lang: &str) -> String {
-    // Intentar espeak-ng primero
-    let espeak_result = std::process::Command::new("espeak-ng")
-        .args(["-v", "es", "--ipa", "-q", texto])
-        .output();
-
-    if let Ok(output) = espeak_result {
-        if output.status.success() {
-            let fonemas = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !fonemas.is_empty() {
-                return fonemas;
-            }
-        }
-    }
-
-    // Fallback: Spanish G2P manual
-    let mut fonemas = String::new();
-    let chars: Vec<char> = texto.to_lowercase().chars().collect();
-    let len = chars.len();
-
-    let mut i = 0;
-    while i < len {
-        let c = chars[i];
-        let next = if i + 1 < len { Some(chars[i + 1]) } else { None };
-        let next2 = if i + 2 < len { Some(chars[i + 2]) } else { None };
-
-        match c {
-            'a' => fonemas.push('a'),
-            'b' => fonemas.push('b'),
-            'c' if next == Some('e') || next == Some('i') => fonemas.push('θ'),
-            'c' => fonemas.push('k'),
-            'd' => fonemas.push('d'),
-            'e' => fonemas.push('e'),
-            'f' => fonemas.push('f'),
-            'g' if next == Some('e') || next == Some('i') => fonemas.push('x'),
-            'g' if next == Some('u') && next2 == Some('e') || next2 == Some('i') => {
-                fonemas.push('ɡ');
-                i += 1; // skip 'u'
-            }
-            'g' => fonemas.push('ɡ'),
-            'h' => {} // silent
-            'i' => fonemas.push('i'),
-            'j' => fonemas.push('x'),
-            'k' => fonemas.push('k'),
-            'l' if next == Some('l') => {
-                fonemas.push('ʎ');
-                i += 1;
-            }
-            'l' => fonemas.push('l'),
-            'm' => fonemas.push('m'),
-            'n' if next == Some('ñ') => {
-                // not possible in normalized text, 'ñ' is single char
-                fonemas.push('ɲ');
-            }
-            'n' => fonemas.push('n'),
-            'ñ' => fonemas.push('ɲ'),
-            'o' => fonemas.push('o'),
-            'p' => fonemas.push('p'),
-            'q' => {
-                fonemas.push('k');
-                if next == Some('u') { i += 1; }
-            }
-            'r' if next == Some('r') => {
-                fonemas.push('r');
-                i += 1;
-            }
-            'r' => fonemas.push('ɾ'),
-            's' => fonemas.push('s'),
-            't' => fonemas.push('t'),
-            'u' => fonemas.push('u'),
-            'v' => fonemas.push('b'),
-            'w' => fonemas.push('w'),
-            'x' => {
-                fonemas.push('ɡ');
-                fonemas.push('s');
-            }
-            'y' => {
-                // 'y' as conjunction 'y' -> /i/ or as consonant -> /ʝ/
-                if i == 0 || chars[i-1] == ' ' {
-                    fonemas.push('ʝ');
-                } else {
-                    fonemas.push('i');
-                }
-            }
-            'z' => fonemas.push('θ'),
-            'á' => { fonemas.push('ˈ'); fonemas.push('a'); }
-            'é' => { fonemas.push('ˈ'); fonemas.push('e'); }
-            'í' => { fonemas.push('ˈ'); fonemas.push('i'); }
-            'ó' => { fonemas.push('ˈ'); fonemas.push('o'); }
-            'ú' => { fonemas.push('ˈ'); fonemas.push('u'); }
-            'ü' => fonemas.push('w'),
-            '¡' | '!' => fonemas.push('!'),
-            '¿' | '?' => fonemas.push('?'),
-            ',' => fonemas.push(','),
-            '.' => fonemas.push('.'),
-            ';' => fonemas.push(';'),
-            ':' => fonemas.push(':'),
-            ' ' => fonemas.push(' '),
-            _ => {} // skip unknown chars
-        }
-        i += 1;
-    }
-    fonemas
-}
-
-// Kokoro v1.0 vocabulary: IPA phoneme char -> token ID
-fn id_fonema(c: char) -> Option<i64> {
-    Some(match c {
-        ';' => 1, ':' => 2, ',' => 3, '.' => 4, '!' => 5, '?' => 6,
-        '—' => 9, '…' => 10, '"' => 11, '(' => 12, ')' => 13,
-        '\u{201c}' => 14, '\u{201d}' => 15,
-        ' ' => 16,
-        '\u{0303}' => 17,
-        '\u{02a3}' => 18, '\u{02a5}' => 19, '\u{02a6}' => 20, '\u{02a8}' => 21,
-        '\u{1d5d}' => 22, '\u{ab67}' => 23,
-        'A' => 24, 'I' => 25, 'O' => 31, 'Q' => 33, 'S' => 35, 'T' => 36,
-        'W' => 39, 'Y' => 41,
-        '\u{1d4a}' => 42,
-        'a' => 43, 'b' => 44, 'c' => 45, 'd' => 46, 'e' => 47, 'f' => 48,
-        'h' => 50, 'i' => 51, 'j' => 52, 'k' => 53, 'l' => 54, 'm' => 55,
-        'n' => 56, 'o' => 57, 'p' => 58, 'q' => 59, 'r' => 60, 's' => 61,
-        't' => 62, 'u' => 63, 'v' => 64, 'w' => 65, 'x' => 66, 'y' => 67,
-        'z' => 68,
-        '\u{0251}' => 69, '\u{0250}' => 70, '\u{0252}' => 71,
-        '\u{00e6}' => 72,
-        '\u{03b2}' => 75, '\u{0254}' => 76, '\u{0255}' => 77,
-        '\u{00e7}' => 78,
-        '\u{0256}' => 80, '\u{00f0}' => 81, '\u{02a4}' => 82,
-        '\u{0259}' => 83,
-        '\u{025a}' => 85, '\u{025b}' => 86, '\u{025c}' => 87,
-        '\u{025f}' => 90, '\u{0261}' => 92,
-        '\u{0265}' => 99, '\u{0268}' => 101, '\u{026a}' => 102,
-        '\u{029d}' => 103,
-        '\u{026f}' => 110, '\u{0270}' => 111,
-        '\u{014b}' => 112, '\u{0273}' => 113, '\u{0272}' => 114, '\u{0274}' => 115,
-        '\u{00f8}' => 116,
-        '\u{0278}' => 118, '\u{03b8}' => 119, '\u{0153}' => 120,
-        '\u{0279}' => 123, '\u{027e}' => 125, '\u{027b}' => 126,
-        '\u{0280}' => 128, '\u{027d}' => 129,
-        '\u{0282}' => 130, '\u{0283}' => 131, '\u{0288}' => 132, '\u{02a7}' => 133,
-        '\u{028a}' => 135, '\u{028b}' => 136,
-        '\u{028c}' => 138, '\u{0263}' => 139, '\u{0264}' => 140,
-        '\u{03c7}' => 142,
-        '\u{028e}' => 143,
-        '\u{0292}' => 147, '\u{0294}' => 148,
-        '\u{02c8}' => 156, '\u{02cc}' => 157, '\u{02d0}' => 158,
-        '\u{02b0}' => 162, '\u{02b2}' => 164,
-        '\u{2193}' => 169, '\u{2192}' => 171, '\u{2197}' => 172, '\u{2198}' => 173,
-        '\u{1d7b}' => 177,
-        _ => return None,
-    })
-}
-
-fn tokenizar_kokoro(fonemas: &str) -> Vec<i64> {
-    let mut tokens = Vec::with_capacity(fonemas.len());
-    for ch in fonemas.chars() {
-        if let Some(id) = id_fonema(ch) {
-            tokens.push(id);
-        }
-    }
-    tokens
-}
-
-// =========================================================================
-// EXTRACTOR DE VOCES desde archivo .npz (ZIP con .npy dentro)
-// =========================================================================
-fn extraer_voces_desde_zip(data: &[u8]) -> Result<(Vec<f32>, Vec<String>), String> {
-    use std::io::Read;
-
-    let cursor = Cursor::new(data);
-    let mut zip = zip::ZipArchive::new(cursor).map_err(|e| format!("Error abriendo ZIP: {}", e))?;
-
-    let mut todas_las_voces = Vec::new();
-    let mut nombres_voces: Vec<String> = Vec::new();
-
-    for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| format!("Error leyendo entry[{}]: {}", i, e))?;
-        let name = entry.name().trim_end_matches('/').to_string();
-
-        // Solo procesar archivos .npy
-        if !name.ends_with(".npy") {
-            println!("  ⏭️   Saltando entry: {} (no es .npy)", name);
-            continue;
-        }
-
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf).map_err(|e| format!("Error leyendo {}: {}", name, e))?;
-
-        // Parsear .npy
-        match extraer_voces_desde_npy(&buf) {
-            Ok(floats) => {
-                let num_voces = floats.len() / 256;
-                println!("  ✅ {}: {} voces ({} floats)", name, num_voces, floats.len());
-                // Cada .npy puede contener múltiples voces (N, 256)
-                // Quitar extensión .npy para usar como nombre base
-                let base_name = name.strip_suffix(".npy").unwrap_or(&name).to_string();
-                // Si tiene nombre "af", el autor coloca voces numeradas internamente
-                for vi in 0..num_voces {
-                    if num_voces > 1 {
-                        nombres_voces.push(format!("{}_{}", base_name, vi));
-                    } else {
-                        nombres_voces.push(base_name.clone());
-                    }
-                }
-                todas_las_voces.extend(floats);
-            }
-            Err(e) => {
-                println!("  ⚠️  {}: error parsing: {}", name, e);
-            }
-        }
-    }
-
-    if todas_las_voces.is_empty() {
-        return Err("No se encontraron voces en el archivo ZIP".to_string());
-    }
-    Ok((todas_las_voces, nombres_voces))
-}
-
-fn extraer_voces_desde_npy(data: &[u8]) -> Result<Vec<f32>, String> {
-    // Formato .npy: magic(6) + version(2) + header_len(2) + header + data
-    if data.len() < 10 || data[0] != 0x93 || data[1] != b'N' || data[2] != b'U' || data[3] != b'M' {
-        return Err("No es un archivo .npy válido".to_string());
-    }
-
-    let header_len = u16::from_le_bytes([data[8], data[9]]) as usize;
-    let header_start = 10;
-    let header_end = header_start + header_len;
-    if header_end > data.len() {
-        return Err("Cabecera .npy más larga que el archivo".to_string());
-    }
-
-    let datastart = header_end;
-    // El header es texto ASCII tipo Python dict: "{'descr': '<f4', 'fortran_order': False, 'shape': (N, 256), }"
-    let header = String::from_utf8_lossy(&data[header_start..header_end]);
-    println!("  📋 NPY header: {}", header.trim());
-
-    let raw_data = &data[datastart..];
-    if raw_data.len() < 4 {
-        return Err("No hay datos después de la cabecera".to_string());
-    }
-
-    // Asumimos float32 little-endian (<f4), que es el formato más común
-    let total_floats = raw_data.len() / 4;
-    let mut result = Vec::with_capacity(total_floats);
-
-    let floats: &[f32] = unsafe {
-        std::slice::from_raw_parts(raw_data.as_ptr() as *const f32, total_floats)
-    };
-    result.extend_from_slice(floats);
-
-    // Sanitizar
-    for v in &mut result {
-        if !v.is_finite() {
-            *v = 0.0;
-        }
-    }
-
-    Ok(result)
+fn cargar_config() -> Result<PiperConfig, Box<dyn std::error::Error>> {
+    let config_str = std::fs::read_to_string("models/config.json")?;
+    let config: PiperConfig = serde_json::from_str(&config_str)?;
+    Ok(config)
 }
 
 fn inicializar_motores() -> Result<AppState, Box<dyn std::error::Error>> {
-    println!("🔊 Inicializando Kokoro TTS en CPU...");
+    let config = cargar_config()?;
+
+    println!("🔊 Cargando modelo Piper-Plus ONNX...");
     let tts_session = Session::builder()?
         .with_execution_providers([
             ExecutionProviderDispatch::from(ort::ep::CPUExecutionProvider::default()),
         ])?
-        .commit_from_file("models/kokoro-v1.0.onnx")?;
-
-    // =========================================================================
-    // DIAGNÓSTICO DE ENTRADAS/SALIDAS DEL MODELO ONNX
-    // =========================================================================
-    println!("\n🔍 [DIAGNÓSTICO ONNX KOKORO] Entradas del modelo:");
-    for (i, input) in tts_session.inputs().iter().enumerate() {
-        println!("   ➡️ [{}] nombre=\"{}\"", i, input.name());
-    }
-    for (i, output) in tts_session.outputs().iter().enumerate() {
-        println!("   ⬅️ [{}] nombre=\"{}\"", i, output.name());
-    }
-    println!("===============================================================\n");
+        .commit_from_file("models/css10-ja-6lang-fp16.onnx")?;
 
     println!("🔊 Inicializando salida de audio con rodio...");
     let rodio_sink_handle = DeviceSinkBuilder::open_default_sink()
@@ -307,230 +66,132 @@ fn inicializar_motores() -> Result<AppState, Box<dyn std::error::Error>> {
     let rodio_player = Player::connect_new(rodio_sink_handle.mixer());
     Box::leak(Box::new(rodio_sink_handle));
 
-    println!("✨ [ÉXITO] Todos los modelos reales están residentes en memoria gráfica.");
+    println!("✨ Piper-Plus listo. Sample rate: {} Hz", config.audio.sample_rate);
     Ok(AppState {
         tts_session: Arc::new(Mutex::new(tts_session)),
         rodio_player: Arc::new(rodio_player),
+        config,
     })
 }
 
-// 2. Comando de Tauri: recibe texto de Whisper → LLM (Qwen 2.5) → Kokoro TTS → rodio
+// 2. Comando de Tauri: recibe texto → Piper-Plus TTS → rodio
 #[tauri::command]
 async fn enviar_pregunta(
     texto: String, 
     state: tauri::State<'_, Arc<Mutex<AppState>>>
 ) -> Result<String, String> {
     let app = state.lock().map_err(|_| "Error de concurrencia en el estado")?;
-    let (tx_kokoro, rx_kokoro): (Sender<String>, Receiver<String>) = unbounded();
+    let (tx_piper, rx_piper): (Sender<String>, Receiver<String>) = unbounded();
 
     println!("💬 Usuario dice: \"{}\"", texto);
 
-    let tts_session_shared = app.tts_session.clone();
+    let tts_session = app.tts_session.clone();
     let rodio_player = app.rodio_player.clone();
-    // LLM desactivado temporalmente — texto va directo a Kokoro
-    let tx_kokoro_llm = tx_kokoro.clone();
-    tokio::spawn(async move {
-        let _ = tx_kokoro_llm.send(texto);
-    });
+    let encoder = PiperEncoder::new(app.config.phoneme_id_map.clone(), UnknownTokenMode::Skip)
+        .map_err(|e| format!("Error clonando encoder: {}", e))?;
+    let config = app.config.clone();
+
+    let _ = tx_piper.send(texto);
+
     drop(app);
 
-    // =========================================================================
-    // HILO KOKORO: rx_kokoro → TTS → rodio
-    // =========================================================================
     tokio::spawn(async move {
-        println!("🔊 [KOKORO] Hilo de voz despertado. Cargando banco de voces...");
+        let phonemizer = SpanishPhonemizer::new();
 
-        let voices_bytes = match std::fs::read("models/voices-v1.0.bin") {
-            Ok(bytes) => {
-                println!("✅ [KOKORO] voices-v1.0.bin leído ({} bytes).", bytes.len());
-                bytes
-            },
-            Err(e) => {
-                eprintln!("❌ [KOKORO] No se encontró models/voices-v1.0.bin: {}", e);
-                return;
-            }
-        };
+        let mut registry = PhonemizerRegistry::new();
+        registry.register("es", Box::new(phonemizer));
 
-        let preview: Vec<String> = voices_bytes.iter().take(16).map(|b| format!("{:02X}", b)).collect();
-        println!("📄 [KOKORO] Primeros 16 bytes: {:?}", preview);
-
-        let (voces_extraidas, nombres_voces) = if voices_bytes.len() > 2 && voices_bytes[0] == b'P' && voices_bytes[1] == b'K' {
-            println!("📦 [KOKORO] Archivo ZIP (.npz) detectado. Extrayendo voces...");
-            extraer_voces_desde_zip(&voices_bytes).unwrap_or_else(|e| {
-                eprintln!("  ❌ Error extrayendo ZIP: {}", e);
-                (Vec::new(), Vec::new())
-            })
-        } else if voices_bytes.len() > 10 && voices_bytes[0] == 0x93 && voices_bytes[1] == b'N' {
-            println!("📦 [KOKORO] Archivo .npy detectado. Extrayendo voces...");
-            let floats = extraer_voces_desde_npy(&voices_bytes).unwrap_or_else(|e| {
-                eprintln!("  ❌ Error extrayendo NPY: {}", e);
-                Vec::new()
-            });
-            let total = floats.len() / 256;
-            let names: Vec<String> = (0..total).map(|i| format!("voice_{}", i)).collect();
-            (floats, names)
-        } else {
-            eprintln!("  ❌ Formato de archivo de voces no reconocido.");
-            (Vec::new(), Vec::new())
-        };
-        let total_voces = voces_extraidas.len() / 256;
-        println!("✅ [KOKORO] {} voces extraídas ({} floats c/u)", total_voces, 256);
-
-        let idx_voz_fija: usize = {
-            let mut idx = nombres_voces.iter().position(|n| n.starts_with("ef_"));
-            if idx.is_none() {
-                idx = nombres_voces.iter().position(|n| {
-                    let bytes = n.as_bytes();
-                    bytes.len() >= 2 && bytes[1] == b'f'
-                });
-            }
-            if idx.is_none() {
-                idx = Some(0);
-            }
-            let final_idx = idx.unwrap();
-            let voice_name = nombres_voces.get(final_idx).cloned().unwrap_or_else(|| "desconocida".to_string());
-            println!("🎤 [KOKORO] Voz seleccionada: #{} \"{}\"", final_idx, voice_name);
-            final_idx
-        };
-
-        println!("🔍 [KOKORO] Nombres de salidas del modelo:");
-        for (i, o) in tts_session_shared.lock().unwrap().outputs().iter().enumerate() {
-            println!("   ⬅️ [{}] \"{}\"", i, o.name());
-        }
-        drop(tts_session_shared.lock().unwrap());
-
-        while let Ok(frase) = rx_kokoro.recv() {
+        while let Ok(frase) = rx_piper.recv() {
             if frase.trim().is_empty() { continue; }
-            println!("\n=== [KOKORO] FRASE RECIBIDA: \"{}\" ===", frase);
+            println!("\n=== [PIPER-PLUS] FRASE: \"{}\" ===", frase);
 
-            let fonemas = fonemizar_texto(&frase, "es");
-            println!("  [1] Fonemas IPA: \"{}\"", fonemas);
-
-            let tokens_raw = tokenizar_kokoro(&fonemas);
-            let num_tokens = tokens_raw.len();
-            println!("  [2] Tokens crudos: {} tokens -> {:?}", num_tokens, tokens_raw);
-            if num_tokens == 0 {
-                eprintln!("  ❌ No se generaron tokens. Saltando.");
-                continue;
-            }
-
-            let max_content = 510;
-            let tokens_truncados: Vec<i64> = if num_tokens > max_content {
-                tokens_raw[..max_content].to_vec()
-            } else {
-                tokens_raw
+            let phon = match registry.get("es") {
+                Some(p) => p,
+                None => { eprintln!("❌ Phonemizer no encontrado"); continue; }
             };
-            let token_count = tokens_truncados.len();
-            println!("  [3] Truncados: {} tokens", token_count);
 
-            let mut tokens_padded = Vec::with_capacity(token_count + 7);
-            tokens_padded.push(16i64);
-            tokens_padded.extend_from_slice(&tokens_truncados);
-            tokens_padded.push(0i64);
-            println!("  [4] Padding: espacio(16)+{} tokens+0 cola -> shape [1, {}]", token_count, tokens_padded.len());
+            let (tokens, prosody) = match phon.phonemize_with_prosody(&frase) {
+                Ok(t) => t,
+                Err(e) => { eprintln!("❌ Error fonemizando: {}", e); continue; }
+            };
+            println!("  [1] IPA tokens: {:?}", tokens);
 
-            let mut vector_estilo = vec![0.0f32; 256];
-            if voces_extraidas.len() >= 256 {
-                let start = idx_voz_fija * 256;
-                vector_estilo.copy_from_slice(&voces_extraidas[start..start + 256]);
-                println!("  [5] Usando voz fija #{} (256 floats)", idx_voz_fija);
+            let (phoneme_ids, prosody_features) = match encoder.encode_with_prosody(&tokens, &prosody) {
+                Ok(r) => r,
+                Err(e) => { eprintln!("❌ Error encode: {}", e); continue; }
+            };
+            println!("  [2] phoneme_ids: {} tokens", phoneme_ids.len());
+
+            let seq_len = phoneme_ids.len();
+            let lid = *config.language_id_map.get("es").unwrap_or(&3);
+
+            use ndarray::Array;
+
+            let input_arr = Array::from_shape_vec([1, seq_len], phoneme_ids).unwrap();
+            let input_lengths_arr = Array::from_shape_vec([1], vec![seq_len as i64]).unwrap();
+            let scales_arr = Array::from_shape_vec([3], vec![
+                config.inference.noise_scale as f32,
+                config.inference.length_scale as f32,
+                config.inference.noise_w as f32,
+            ]).unwrap();
+            let lid_arr = Array::from_shape_vec([1], vec![lid]).unwrap();
+
+            let pf_shape = [1, seq_len, 3];
+            let pf_flat: Vec<i64> = if prosody_features.len() == seq_len {
+                prosody_features.into_iter().flatten().map(|v| v as i64).collect()
             } else {
-                eprintln!("  ❌ No hay voces extraídas disponibles.");
-                continue;
-            }
+                vec![0i64; seq_len * 3]
+            };
+            let prosody_arr = Array::from_shape_vec(pf_shape, pf_flat).unwrap();
 
-            println!("  [6] Creando tensores ONNX...");
-            let array_texto = ndarray::Array::from_shape_vec([1, tokens_padded.len()], tokens_padded).unwrap();
-            let array_estilo = ndarray::Array::from_shape_vec([1, 256], vector_estilo).unwrap();
-            let array_speed = ndarray::Array::from_shape_vec([1], vec![0.8f32]).unwrap();
-            println!("  [6] tokens shape=[1,{}] estilo shape=[1,256] speed=[1]", array_texto.shape()[1]);
+            let speaker_emb_arr = Array::from_shape_vec([1, 256], vec![0.0f32; 256]).unwrap();
+            let speaker_mask_arr = Array::from_shape_vec([1, 1], vec![0i64]).unwrap();
 
-            let tensor_texto = ort::value::Tensor::from_array(array_texto).unwrap();
-            let tensor_estilo = ort::value::Tensor::from_array(array_estilo).unwrap();
-            let tensor_speed = ort::value::Tensor::from_array(array_speed).unwrap();
-            println!("  [6] Tensores creados correctamente.");
+            let t_input = ort::value::Tensor::from_array(input_arr).unwrap();
+            let t_lengths = ort::value::Tensor::from_array(input_lengths_arr).unwrap();
+            let t_scales = ort::value::Tensor::from_array(scales_arr).unwrap();
+            let t_lid = ort::value::Tensor::from_array(lid_arr).unwrap();
+            let t_prosody = ort::value::Tensor::from_array(prosody_arr).unwrap();
+            let t_spk = ort::value::Tensor::from_array(speaker_emb_arr).unwrap();
+            let t_spk_mask = ort::value::Tensor::from_array(speaker_mask_arr).unwrap();
 
             let entradas = ort::inputs![
-                "tokens" => &tensor_texto,
-                "style" => &tensor_estilo,
-                "speed" => &tensor_speed
+                "input" => t_input,
+                "input_lengths" => t_lengths,
+                "scales" => t_scales,
+                "lid" => t_lid,
+                "prosody_features" => t_prosody,
+                "speaker_embedding" => t_spk,
+                "speaker_embedding_mask" => t_spk_mask
             ];
-            println!("  [6] ValueMap de entrada construido.");
 
-            println!("  [7] Ejecutando inferencia en CPU...");
-            if let Ok(mut tts_engine) = tts_session_shared.lock() {
-                println!("  [7] Mutex adquirido. Llamando tts_engine.run()...");
-                match tts_engine.run(entradas) {
-                    Ok(salidas) => {
-                        println!("  [7] Inferencia exitosa! {} salidas recibidas.", salidas.len());
-                        for (i, (name, val)) in salidas.iter().enumerate() {
-                            println!("  [7]   Salida[{}]: nombre=\"{}\" tipo={:?}", i, name, val.try_extract_tensor::<f32>().ok().map(|t| format!("f32[{}]", t.1.len())).unwrap_or_else(|| "??".into()));
+            match tts_session.lock().unwrap().run(entradas) {
+                Ok(salidas) => {
+                    if let Some(audio_val) = salidas.get("output") {
+                        if let Ok(muestras_audio) = audio_val.try_extract_tensor::<f32>() {
+                            let num_muestras = muestras_audio.1.len();
+                            println!("  ✅ Audio generado: {} muestras a {} Hz", num_muestras, config.audio.sample_rate);
+
+                            if num_muestras < 100 { continue; }
+
+                            let audio_samples: Vec<f32> = muestras_audio.1.to_vec();
+                            let buffer = rodio::buffer::SamplesBuffer::new(
+                                NonZero::new(1).unwrap(),
+                                NonZero::new(config.audio.sample_rate).unwrap(),
+                                audio_samples,
+                            );
+                            rodio_player.append(buffer);
+                            println!("  ✅ Audio enviado a rodio!");
                         }
-
-                        let audio_out = salidas.get("audio")
-                            .or_else(|| salidas.get("waveform"))
-                            .or_else(|| salidas.get("output"));
-
-                        if let Some(audio_val) = audio_out {
-                            println!("  [7] Salida de audio encontrada.");
-
-                            if let Ok(muestras_audio) = audio_val.try_extract_tensor::<f32>() {
-                                let num_muestras = muestras_audio.1.len();
-                                let slice = &muestras_audio.1[..num_muestras.min(10)];
-                                let max_val = muestras_audio.1.iter().cloned().fold(0.0f32, f32::max);
-                                let min_val = muestras_audio.1.iter().cloned().fold(0.0f32, f32::min);
-                                println!("  ✅ [KOKORO] Audio generado: {} muestras f32", num_muestras);
-                                println!("  ✅ [KOKORO]   Primeras 10: {:?}", slice);
-                                println!("  ✅ [KOKORO]   Rango: [{:.4}, {:.4}]", min_val, max_val);
-
-                                if num_muestras < 100 {
-                                    eprintln!("  ⚠️  Audio muy corto ({} muestras). Puede ser silencio.", num_muestras);
-                                }
-
-                                let audio_samples: Vec<f32> = muestras_audio.1.to_vec();
-                                let audio_fade = recortar_onset(&audio_samples, 0.005);
-                                let buffer = rodio::buffer::SamplesBuffer::new(
-                                    NonZero::new(1).unwrap(),
-                                    NonZero::new(24000).unwrap(),
-                                    audio_fade,
-                                );
-                                println!("  ✅ [KOKORO] SamplesBuffer creado. Append a rodio...");
-                                rodio_player.append(buffer);
-                                println!("  ✅ [KOKORO] Audio enviado a rodio para reproducción!");
-                            } else {
-                                if let Ok(muestras_i16) = audio_val.try_extract_tensor::<i16>() {
-                                    let num_muestras = muestras_i16.1.len();
-                                    println!("  [KOKORO] Audio en formato i16, {} muestras. Convirtiendo...", num_muestras);
-                                    let audio_samples: Vec<f32> = muestras_i16.1.iter().map(|&s| s as f32 / 32768.0).collect();
-                                    let audio_fade = recortar_onset(&audio_samples, 0.005);
-                                    let buffer = rodio::buffer::SamplesBuffer::new(
-                                        NonZero::new(1).unwrap(),
-                                        NonZero::new(24000).unwrap(),
-                                        audio_fade,
-                                    );
-                                    rodio_player.append(buffer);
-                                    println!("  ✅ [KOKORO] Audio i16 convertido y enviado a rodio!");
-                                } else {
-                                    eprintln!("  ❌ No se pudo extraer audio como f32 ni como i16.");
-                                }
-                            }
-                        } else {
-                            eprintln!("  ❌ No se encontró salida 'audio', 'waveform' ni 'output'.");
-                            eprintln!("  Salidas disponibles: {:?}", salidas.iter().map(|(n,_)| n).collect::<Vec<_>>());
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!("  ❌ Falló inferencia: {:?}", e);
                     }
                 }
-            } else {
-                eprintln!("  ❌ Bloqueo fallido del Mutex.");
+                Err(e) => eprintln!("❌ Falló inferencia: {:?}", e),
             }
-            println!("=== [KOKORO] FIN FRASE ===\n");
+            println!("=== [PIPER-PLUS] FIN ===\n");
         }
     });
 
-    Ok("Pipeline LLM → TTS activo".to_string())
+    Ok("TTS activo".to_string())
 }
 
 // 3. Comando de Tauri 2: Tu función intacta de Yamabiko (Whisper + Silero VAD)
@@ -566,25 +227,6 @@ async fn procesar_audio_whisper(muestras: Vec<f32>) -> Result<String, String> {
     let resultado_final = texto_transcrito.trim().to_string();
     println!("📝 Whisper entendió (Yamabiko): \"{}\"", resultado_final);
     Ok(resultado_final)
-}
-
-// =========================================================================
-// Procesamiento de audio: recorte de onset brusco por energía
-// =========================================================================
-fn recortar_onset(muestras: &[f32], threshold: f32) -> Vec<f32> {
-    let max_val = muestras.iter().cloned().fold(0.0f32, f32::max);
-    let onset = muestras.iter().position(|&s| s.abs() > threshold).unwrap_or(0);
-    let start = onset.saturating_sub(120);
-    let mut audio: Vec<f32> = muestras[start..].to_vec();
-    println!("  [RECORTE] total={} max={:.4} onset={} trim={} final={}", muestras.len(), max_val, onset, start, audio.len());
-    let fade = 240.min(audio.len());
-    for i in 0..fade {
-        audio[i] *= (i as f32) / (fade as f32);
-    }
-    if !audio.is_empty() {
-        audio[0] = 0.0;
-    }
-    audio
 }
 
 // 4. Función Principal de Arranque
