@@ -45,7 +45,7 @@ struct AppState {
 }
 
 fn cargar_config() -> Result<PiperConfig, Box<dyn std::error::Error>> {
-    let config_str = std::fs::read_to_string("models/config.json")?;
+    let config_str = std::fs::read_to_string("models/piper-multi-lang-config.json")?;
     let config: PiperConfig = serde_json::from_str(&config_str)?;
     Ok(config)
 }
@@ -58,7 +58,7 @@ fn inicializar_motores() -> Result<AppState, Box<dyn std::error::Error>> {
         .with_execution_providers([
             ExecutionProviderDispatch::from(ort::ep::CPUExecutionProvider::default()),
         ])?
-        .commit_from_file("models/css10-ja-6lang-fp16.onnx")?;
+        .commit_from_file("models/piper-multi-lang.onnx")?;
 
     println!("🔊 Inicializando salida de audio con rodio...");
     let rodio_sink_handle = DeviceSinkBuilder::open_default_sink()
@@ -103,89 +103,112 @@ async fn enviar_pregunta(
 
         while let Ok(frase) = rx_piper.recv() {
             if frase.trim().is_empty() { continue; }
-            println!("\n=== [PIPER-PLUS] FRASE: \"{}\" ===", frase);
+            println!("\n=== [PIPER-PLUS] TEXTO: \"{}\" ===", frase);
+
+            let oraciones: Vec<&str> = frase.split(|c: char| c == '.' || c == '!' || c == '?')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            if oraciones.is_empty() { continue; }
 
             let phon = match registry.get("es") {
                 Some(p) => p,
                 None => { eprintln!("❌ Phonemizer no encontrado"); continue; }
             };
 
-            let (tokens, prosody) = match phon.phonemize_with_prosody(&frase) {
-                Ok(t) => t,
-                Err(e) => { eprintln!("❌ Error fonemizando: {}", e); continue; }
-            };
-            println!("  [1] IPA tokens: {:?}", tokens);
+            let mut audio_completo: Vec<f32> = Vec::new();
+            let silencio_len = (config.audio.sample_rate as f32 * 0.25) as usize;
+            let silencio = vec![0.0f32; silencio_len];
 
-            let (phoneme_ids, prosody_features) = match encoder.encode_with_prosody(&tokens, &prosody) {
-                Ok(r) => r,
-                Err(e) => { eprintln!("❌ Error encode: {}", e); continue; }
-            };
-            println!("  [2] phoneme_ids: {} tokens", phoneme_ids.len());
+            for (i, oracion) in oraciones.iter().enumerate() {
+                println!("  [Oración {}]: \"{}\"", i + 1, oracion);
 
-            let seq_len = phoneme_ids.len();
-            let lid = *config.language_id_map.get("es").unwrap_or(&3);
+                let (tokens, prosody) = match phon.phonemize_with_prosody(oracion) {
+                    Ok(t) => t,
+                    Err(e) => { eprintln!("❌ Error fonemizando: {}", e); continue; }
+                };
+                println!("    IPA tokens: {:?}", tokens);
 
-            use ndarray::Array;
+                let (phoneme_ids, prosody_features) = match encoder.encode_with_prosody(&tokens, &prosody) {
+                    Ok(r) => r,
+                    Err(e) => { eprintln!("❌ Error encode: {}", e); continue; }
+                };
+                println!("    phoneme_ids: {} tokens", phoneme_ids.len());
 
-            let input_arr = Array::from_shape_vec([1, seq_len], phoneme_ids).unwrap();
-            let input_lengths_arr = Array::from_shape_vec([1], vec![seq_len as i64]).unwrap();
-            let scales_arr = Array::from_shape_vec([3], vec![
-                config.inference.noise_scale as f32,
-                config.inference.length_scale as f32,
-                config.inference.noise_w as f32,
-            ]).unwrap();
-            let lid_arr = Array::from_shape_vec([1], vec![lid]).unwrap();
+                let seq_len = phoneme_ids.len();
+                if seq_len == 0 { continue; }
 
-            let pf_shape = [1, seq_len, 3];
-            let pf_flat: Vec<i64> = if prosody_features.len() == seq_len {
-                prosody_features.into_iter().flatten().map(|v| v as i64).collect()
-            } else {
-                vec![0i64; seq_len * 3]
-            };
-            let prosody_arr = Array::from_shape_vec(pf_shape, pf_flat).unwrap();
+                let lid = *config.language_id_map.get("es").unwrap_or(&3);
 
-            let speaker_emb_arr = Array::from_shape_vec([1, 256], vec![0.0f32; 256]).unwrap();
-            let speaker_mask_arr = Array::from_shape_vec([1, 1], vec![0i64]).unwrap();
+                use ndarray::Array;
 
-            let t_input = ort::value::Tensor::from_array(input_arr).unwrap();
-            let t_lengths = ort::value::Tensor::from_array(input_lengths_arr).unwrap();
-            let t_scales = ort::value::Tensor::from_array(scales_arr).unwrap();
-            let t_lid = ort::value::Tensor::from_array(lid_arr).unwrap();
-            let t_prosody = ort::value::Tensor::from_array(prosody_arr).unwrap();
-            let t_spk = ort::value::Tensor::from_array(speaker_emb_arr).unwrap();
-            let t_spk_mask = ort::value::Tensor::from_array(speaker_mask_arr).unwrap();
+                let input_arr = Array::from_shape_vec([1, seq_len], phoneme_ids).unwrap();
+                let input_lengths_arr = Array::from_shape_vec([1], vec![seq_len as i64]).unwrap();
+                let scales_arr = Array::from_shape_vec([3], vec![
+                    config.inference.noise_scale as f32,
+                    config.inference.length_scale as f32,
+                    config.inference.noise_w as f32,
+                ]).unwrap();
+                let lid_arr = Array::from_shape_vec([1], vec![lid]).unwrap();
 
-            let entradas = ort::inputs![
-                "input" => t_input,
-                "input_lengths" => t_lengths,
-                "scales" => t_scales,
-                "lid" => t_lid,
-                "prosody_features" => t_prosody,
-                "speaker_embedding" => t_spk,
-                "speaker_embedding_mask" => t_spk_mask
-            ];
+                let pf_shape = [1, seq_len, 3];
+                let pf_flat: Vec<i64> = if prosody_features.len() == seq_len {
+                    prosody_features.into_iter().flatten().map(|v| v as i64).collect()
+                } else {
+                    vec![0i64; seq_len * 3]
+                };
+                let prosody_arr = Array::from_shape_vec(pf_shape, pf_flat).unwrap();
 
-            match tts_session.lock().unwrap().run(entradas) {
-                Ok(salidas) => {
-                    if let Some(audio_val) = salidas.get("output") {
-                        if let Ok(muestras_audio) = audio_val.try_extract_tensor::<f32>() {
-                            let num_muestras = muestras_audio.1.len();
-                            println!("  ✅ Audio generado: {} muestras a {} Hz", num_muestras, config.audio.sample_rate);
+                let speaker_emb_arr = Array::from_shape_vec([1, 256], vec![0.0f32; 256]).unwrap();
+                let speaker_mask_arr = Array::from_shape_vec([1, 1], vec![0i64]).unwrap();
 
-                            if num_muestras < 100 { continue; }
+                let t_input = ort::value::Tensor::from_array(input_arr).unwrap();
+                let t_lengths = ort::value::Tensor::from_array(input_lengths_arr).unwrap();
+                let t_scales = ort::value::Tensor::from_array(scales_arr).unwrap();
+                let t_lid = ort::value::Tensor::from_array(lid_arr).unwrap();
+                let t_prosody = ort::value::Tensor::from_array(prosody_arr).unwrap();
+                let t_spk = ort::value::Tensor::from_array(speaker_emb_arr).unwrap();
+                let t_spk_mask = ort::value::Tensor::from_array(speaker_mask_arr).unwrap();
 
-                            let audio_samples: Vec<f32> = muestras_audio.1.to_vec();
-                            let buffer = rodio::buffer::SamplesBuffer::new(
-                                NonZero::new(1).unwrap(),
-                                NonZero::new(config.audio.sample_rate).unwrap(),
-                                audio_samples,
-                            );
-                            rodio_player.append(buffer);
-                            println!("  ✅ Audio enviado a rodio!");
+                let entradas = ort::inputs![
+                    "input" => t_input,
+                    "input_lengths" => t_lengths,
+                    "scales" => t_scales,
+                    "lid" => t_lid,
+                    "prosody_features" => t_prosody,
+                    "speaker_embedding" => t_spk,
+                    "speaker_embedding_mask" => t_spk_mask
+                ];
+
+                match tts_session.lock().unwrap().run(entradas) {
+                    Ok(salidas) => {
+                        if let Some(audio_val) = salidas.get("output") {
+                            if let Ok(muestras_audio) = audio_val.try_extract_tensor::<f32>() {
+                                let num_muestras = muestras_audio.1.len();
+                                println!("    Audio: {} muestras", num_muestras);
+
+                                if num_muestras > 100 {
+                                    if i > 0 {
+                                        audio_completo.extend_from_slice(&silencio);
+                                    }
+                                    audio_completo.extend_from_slice(&muestras_audio.1.to_vec());
+                                }
+                            }
                         }
                     }
+                    Err(e) => eprintln!("❌ Falló inferencia: {:?}", e),
                 }
-                Err(e) => eprintln!("❌ Falló inferencia: {:?}", e),
+            }
+
+            if !audio_completo.is_empty() {
+                let buffer = rodio::buffer::SamplesBuffer::new(
+                    NonZero::new(1).unwrap(),
+                    NonZero::new(config.audio.sample_rate).unwrap(),
+                    audio_completo,
+                );
+                rodio_player.append(buffer);
+                println!("  ✅ Audio completo enviado a rodio!");
             }
             println!("=== [PIPER-PLUS] FIN ===\n");
         }
