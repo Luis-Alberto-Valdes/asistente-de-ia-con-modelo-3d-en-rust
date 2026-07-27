@@ -32,5 +32,5 @@ ort = { version = "2.0.0-rc.12", features = ["directml"] }
 crossbeam-channel = "0.5.15"
 ndarray = "0.17.2"
 rodio = "0.22.2"
-piper-plus-g2p = "0.4.0"
+piper-plus-g2p = { path = "../../piper/piper-plus/src/rust/piper-plus-g2p" }
 
