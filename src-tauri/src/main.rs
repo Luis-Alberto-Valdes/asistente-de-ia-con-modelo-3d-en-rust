@@ -1,4 +1,3 @@
-// Previene que se abra la ventana negra de la consola en Windows cuando ejecutas Tauri en producción
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::HashMap;
@@ -13,6 +12,10 @@ use rodio::Player;
 use serde::Deserialize;
 use piper_plus_g2p::{PhonemizerRegistry, PiperEncoder, UnknownTokenMode};
 use piper_plus_g2p::spanish::SpanishPhonemizer;
+use std::num::NonZeroU32;
+use llama_cpp_4::{LlamaBackend, LlamaModel, LlamaModelParams, LlamaContextParams, LlamaBatch, AddBos, Special, LlamaSampler};
+use llama_cpp_4::model::LlamaChatMessage;
+use llama_cpp_4::token_type::LlamaTokenAttr;
 
 fn peak_normalize(audio: &[f32]) -> Vec<f32> {
     if audio.is_empty() { return Vec::new(); }
@@ -52,7 +55,7 @@ fn trim_silence(audio: &[f32]) -> Vec<f32> {
 }
 
 // =========================================================================
-// Config del modelo Piper-Plus (cargado desde config.json)
+// Config
 // =========================================================================
 #[derive(Deserialize, Clone)]
 struct PiperConfig {
@@ -74,21 +77,25 @@ struct AudioConfig {
     sample_rate: u32,
 }
 
-// Estado global de Tauri
 struct AppState {
     tts_session: Arc<Mutex<Session>>,
     rodio_player: Arc<Player>,
     config: PiperConfig,
+    llm_model: LlamaModel,
 }
 
-fn cargar_config() -> Result<PiperConfig, Box<dyn std::error::Error>> {
+fn cargar_config() -> std::result::Result<PiperConfig, Box<dyn std::error::Error>> {
     let config_str = std::fs::read_to_string("models/piper-multi-lang-config.json")?;
     let config: PiperConfig = serde_json::from_str(&config_str)?;
     Ok(config)
 }
 
-fn inicializar_motores() -> Result<AppState, Box<dyn std::error::Error>> {
+fn inicializar_motores() -> std::result::Result<AppState, Box<dyn std::error::Error>> {
     let config = cargar_config()?;
+
+    let _models_abs = std::env::current_dir()
+        .map(|p| p.join("models"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("models"));
 
     println!("🔊 Cargando modelo Piper-Plus ONNX...");
     let tts_session = Session::builder()?
@@ -103,20 +110,105 @@ fn inicializar_motores() -> Result<AppState, Box<dyn std::error::Error>> {
     let rodio_player = Player::connect_new(rodio_sink_handle.mixer());
     Box::leak(Box::new(rodio_sink_handle));
 
+    println!("🤖 Cargando LLM (Qwen 2.5)...");
+
+    let backend = LlamaBackend::init()?;
+
+    let llm_model = LlamaModel::load_from_file(
+        &backend,
+        "models/llm.gguf",
+        &LlamaModelParams::default(),
+    )?;
+
     println!("✨ Piper-Plus listo. Sample rate: {} Hz", config.audio.sample_rate);
     Ok(AppState {
         tts_session: Arc::new(Mutex::new(tts_session)),
         rodio_player: Arc::new(rodio_player),
         config,
+        llm_model,
     })
 }
 
-// 2. Comando de Tauri: recibe texto → Piper-Plus TTS → rodio
+fn generar_respuesta_llm(
+    llm_model: &LlamaModel,
+    user_text: &str,
+) -> std::result::Result<String, String> {
+    let mut ctx = llm_model.new_context(
+        &LlamaBackend::init().map_err(|e| format!("Error inicializando backend: {:?}", e))?,
+        LlamaContextParams::default().with_n_ctx(Some(NonZeroU32::new(4096).unwrap())),
+    ).map_err(|e| format!("Error creando contexto LLM: {:?}", e))?;
+
+    let messages = vec![
+        LlamaChatMessage::new(
+            "system".into(),
+            "Eres un asistente amigable que responde en español de forma clara, natural y concisa.".into(),
+        ).map_err(|e| format!("Error creando mensaje: {:?}", e))?,
+        LlamaChatMessage::new(
+            "user".into(),
+            user_text.into(),
+        ).map_err(|e| format!("Error creando mensaje: {:?}", e))?,
+    ];
+
+    let prompt = llm_model.apply_chat_template(None, &messages, false)
+        .map_err(|e| format!("Error aplicando chat template: {:?}", e))?;
+
+    let tokens = llm_model.str_to_token(&prompt, AddBos::Always)
+        .map_err(|e| format!("Error tokenizando: {:?}", e))?;
+
+    if tokens.is_empty() {
+        return Err("No se generaron tokens".into());
+    }
+
+    let mut batch = LlamaBatch::new(tokens.len(), 1);
+    for (i, &token) in tokens.iter().enumerate() {
+        batch.add(token, i as i32, &[0], i == tokens.len() - 1)
+            .map_err(|e| format!("Error agregando token: {:?}", e))?;
+    }
+    ctx.decode(&mut batch).map_err(|e| format!("Error decodificando prompt: {:?}", e))?;
+
+    let sampler = LlamaSampler::chain_simple([
+        LlamaSampler::temp(0.7),
+        LlamaSampler::top_p(0.9, 1),
+        LlamaSampler::dist(42),
+    ]);
+
+    let max_tokens = 256;
+    let mut generated = String::new();
+    let mut pos = tokens.len() as i32;
+
+    for _ in 0..max_tokens {
+        let next = sampler.sample(&ctx, -1);
+        if llm_model.is_eog_token(next) { break; }
+
+        let mut next_batch = LlamaBatch::new(1, 1);
+        next_batch.add(next, pos, &[0], true)
+            .map_err(|e| format!("Error agregando token: {:?}", e))?;
+        ctx.decode(&mut next_batch).map_err(|e| format!("Error decodificando: {:?}", e))?;
+        pos += 1;
+
+        if !llm_model.token_attr(next).contains(LlamaTokenAttr::Normal) { continue; }
+
+        let piece = match llm_model.token_to_str(next, Special::Tokenize) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        generated.push_str(&piece);
+    }
+
+    Ok(generated
+        .lines()
+        .skip_while(|l| l.starts_with('@') || l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string())
+}
+
 #[tauri::command]
 async fn enviar_pregunta(
     texto: String, 
     state: tauri::State<'_, Arc<Mutex<AppState>>>
-) -> Result<String, String> {
+) -> std::result::Result<String, String> {
     let app = state.lock().map_err(|_| "Error de concurrencia en el estado")?;
     let (tx_piper, rx_piper): (Sender<String>, Receiver<String>) = unbounded();
 
@@ -126,8 +218,12 @@ async fn enviar_pregunta(
     let rodio_player = app.rodio_player.clone();
     let config = app.config.clone();
 
-    let _ = tx_piper.send(texto);
+    // Generar respuesta con LLM
+    println!("🤔 Generando respuesta con LLM...");
+    let respuesta = generar_respuesta_llm(&app.llm_model, &texto)?;
+    println!("💬 LLM responde: \"{}\"", respuesta);
 
+    let _ = tx_piper.send(respuesta);
     drop(app);
 
     tokio::spawn(async move {
@@ -184,9 +280,11 @@ async fn enviar_pregunta(
             let seq_len = phoneme_ids.len();
             let lid = *config.language_id_map.get("es").unwrap_or(&3);
 
+            println!("    IDs enviadas ({}): {:?}", seq_len, phoneme_ids);
+
             use ndarray::Array;
 
-            let input_arr = Array::from_shape_vec([1, seq_len], phoneme_ids.clone()).unwrap();
+            let input_arr = Array::from_shape_vec([1, seq_len], phoneme_ids).unwrap();
             let input_lengths_arr = Array::from_shape_vec([1], vec![seq_len as i64]).unwrap();
 
             let scales_arr = Array::from_shape_vec([3], vec![
@@ -195,14 +293,12 @@ async fn enviar_pregunta(
                 config.inference.noise_w as f32,
             ]).unwrap();
             let lid_arr = Array::from_shape_vec([1], vec![lid]).unwrap();
-
             let pf_shape = [1, seq_len, 3];
             let pf_flat: Vec<i64> = if prosody_features.len() == seq_len {
                 prosody_features.into_iter().flatten().map(|v| v as i64).collect()
             } else {
                 vec![0i64; seq_len * 3]
             };
-            println!("    IDs enviadas ({}): {:?}", seq_len, phoneme_ids);
             if pf_flat.len() > 0 {
                 let end = 30.min(pf_flat.len());
                 println!("    Prosody features (first 30): {:?}", &pf_flat[..end]);
@@ -263,9 +359,8 @@ async fn enviar_pregunta(
     Ok("TTS activo".to_string())
 }
 
-// 3. Comando de Tauri 2: Tu función intacta de Yamabiko (Whisper + Silero VAD)
 #[tauri::command]
-async fn procesar_audio_whisper(muestras: Vec<f32>) -> Result<String, String> {
+async fn procesar_audio_whisper(muestras: Vec<f32>) -> std::result::Result<String, String> {
     if muestras.is_empty() { return Err("El buffer de audio está vacío".to_string()); }
     println!("🎙️ Recibidos {} bytes de audio filtrado desde React...", muestras.len() * 4);
 
@@ -282,7 +377,7 @@ async fn procesar_audio_whisper(muestras: Vec<f32>) -> Result<String, String> {
 
     println!("⚡ Transcribiendo mediante la arquitectura nativa de Yamabiko...");
     let inner_processor = whisper_pipeline.processor_mut();
-    inner_processor.insert_audio_chunk(&muestras);
+    let _ = inner_processor.insert_audio_chunk(&muestras);
 
     let output = inner_processor.process()
         .map_err(|e| format!("Error en la inferencia de Yamabiko: {:?}", e))?;
@@ -298,7 +393,6 @@ async fn procesar_audio_whisper(muestras: Vec<f32>) -> Result<String, String> {
     Ok(resultado_final)
 }
 
-// 4. Función Principal de Arranque
 #[tokio::main]
 async fn main() {
     std::env::set_var("GGML_VULKAN", "1");
@@ -312,7 +406,19 @@ async fn main() {
         }
     };
 
-    println!("🔄 Sincronización de IA completada con éxito. Abriendo Tauri...");
+    println!("🔄 Sincronización de IA completada con éxito. Ejecutando autodiagnóstico del LLM...");
+
+    // Autodiagnóstico: prueba rápida del LLM
+    {
+        let llm = &estado_ia.lock().unwrap().llm_model;
+        let test_input = "Escribe una frase corta en español.";
+        match generar_respuesta_llm(llm, test_input) {
+            Ok(resp) => println!("✅ LLM responde: \"{}\"", resp),
+            Err(e) => eprintln!("❌ Error en LLM: {}", e),
+        }
+    }
+
+    println!("🔄 Abriendo Tauri...");
     tauri::Builder::default()
         .manage(estado_ia)
         .invoke_handler(tauri::generate_handler![enviar_pregunta, procesar_audio_whisper])
