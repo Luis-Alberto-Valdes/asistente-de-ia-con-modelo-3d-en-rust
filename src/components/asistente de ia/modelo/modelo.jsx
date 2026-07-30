@@ -3,7 +3,8 @@ import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm'
 import { configurarLoaderAnimacion, inicializarMixerCentral, obtenerMixerCentral } from '../../../assets/animaciones/animaciones.js'
-import { idleAnimation, wavingAnimation } from '../../../assets/animaciones/index.js'
+import { idleAnimation, wavingAnimation, lipsyncAnimation } from '../../../assets/animaciones/index.js'
+import { listen } from '@tauri-apps/api/event'
 
 export default function Modelo () {
   const containerRef = useRef(null)
@@ -44,6 +45,7 @@ export default function Modelo () {
 
     let animationFrameId = null
     let currentVrm = null
+    let unlisten = null
 
     loader.load('/Vivi.vrm', async gltf => {
       const vrm = gltf.userData.vrm
@@ -52,6 +54,8 @@ export default function Modelo () {
       vrm.update(0)
       scene.add(vrm.scene)
 
+      lipsyncAnimation.prepararLipSync(vrm)
+
       // Inicializar el mezclador core vinculado al modelo
       const mixer = inicializarMixerCentral(vrm)
 
@@ -59,33 +63,32 @@ export default function Modelo () {
       await Promise.all([
         idleAnimation.prepararIdle(loader, vrm, mixer),
         wavingAnimation.prepararWaving(loader, vrm, mixer)
-      ]) // Inicia en reposo para luego hacer la transición al saludo
-      // SECUENCIA AUTOMÁTICA: Ejecutamos el saludo de entrada inmediatamente
-      // Tu archivo waving.js ya tiene programado regresar a Idle al terminar
+      ])
       setTimeout(() => {
         idleAnimation.reproducirReposo()
         wavingAnimation.reproducirSaludo()
       }
-      , 500) // Pequeña demora para que el modelo se estabilice antes de la animación
-      // Sincronización inicial del tiempo antes de arrancar el bucle
+      , 500)
       timer.update(performance.now())
       vrm.update(0)
       mixer.update(0)
 
-      // Bucle de animación optimizado
+      unlisten = await listen('tts:phonemes', (event) => {
+        lipsyncAnimation.iniciarLipSync(event.payload)
+      })
+
       const animate = (timestamp) => {
         animationFrameId = window.requestAnimationFrame(animate)
 
         timer.update(timestamp)
-        // Limitar el delta previene tirones visuales en webviews de Tauri a 144Hz+
         const delta = Math.min(timer.getDelta(), 0.1)
 
-        // Actualiza físicas de ropa/cabello del VRM
-        if (currentVrm) currentVrm.update(delta)
-
-        // Actualiza el movimiento de la animación activa a través del mixer central
         const mixerCentral = obtenerMixerCentral()
         if (mixerCentral) mixerCentral.update(delta)
+
+        lipsyncAnimation.actualizarLipSync(delta)
+
+        if (currentVrm) currentVrm.update(delta)
 
         renderer.render(scene, camera)
       }
@@ -94,9 +97,9 @@ export default function Modelo () {
       animate(performance.now())
     })
 
-    // Limpieza estricta de memoria al desmontar el componente en React
     return () => {
       if (animationFrameId) window.cancelAnimationFrame(animationFrameId)
+      if (unlisten) unlisten()
       resizeObserver.disconnect()
       renderer.dispose()
       if (container && container.contains(renderer.domElement)) {

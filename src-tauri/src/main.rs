@@ -9,13 +9,14 @@ use crossbeam_channel::{unbounded, Sender, Receiver};
 use yamabiko_whisper::{OnlineAsrModel, VadModel, AsrPipeline, AudioInputConfig};
 use rodio::stream::DeviceSinkBuilder;
 use rodio::Player;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use piper_plus_g2p::{PhonemizerRegistry, PiperEncoder, UnknownTokenMode};
 use piper_plus_g2p::spanish::SpanishPhonemizer;
 use std::num::NonZeroU32;
 use llama_cpp_4::{LlamaBackend, LlamaModel, LlamaModelParams, LlamaContextParams, LlamaBatch, AddBos, Special, LlamaSampler};
 use llama_cpp_4::model::LlamaChatMessage;
 use llama_cpp_4::token_type::LlamaTokenAttr;
+use tauri::Emitter;
 
 fn peak_normalize(audio: &[f32]) -> Vec<f32> {
     if audio.is_empty() { return Vec::new(); }
@@ -204,27 +205,36 @@ fn generar_respuesta_llm(
         .to_string())
 }
 
+#[derive(Clone, Serialize)]
+struct PhonemeTimelineEntry {
+    phoneme: String,
+    start: f64,
+    end: f64,
+}
+
 #[tauri::command]
 async fn enviar_pregunta(
+    app: tauri::AppHandle,
     texto: String, 
     state: tauri::State<'_, Arc<Mutex<AppState>>>
 ) -> std::result::Result<String, String> {
-    let app = state.lock().map_err(|_| "Error de concurrencia en el estado")?;
+    let app_state = state.lock().map_err(|_| "Error de concurrencia en el estado")?;
     let (tx_piper, rx_piper): (Sender<String>, Receiver<String>) = unbounded();
 
     println!("💬 Usuario dice: \"{}\"", texto);
 
-    let tts_session = app.tts_session.clone();
-    let rodio_player = app.rodio_player.clone();
-    let config = app.config.clone();
+    let tts_session = app_state.tts_session.clone();
+    let rodio_player = app_state.rodio_player.clone();
+    let config = app_state.config.clone();
 
-    // Generar respuesta con LLM
     println!("🤔 Generando respuesta con LLM...");
-    let respuesta = generar_respuesta_llm(&app.llm_model, &texto)?;
+    let respuesta = generar_respuesta_llm(&app_state.llm_model, &texto)?;
     println!("💬 LLM responde: \"{}\"", respuesta);
 
     let _ = tx_piper.send(respuesta);
-    drop(app);
+    drop(app_state);
+
+    let app_handle = app.clone();
 
     tokio::spawn(async move {
         let phonemizer = SpanishPhonemizer::new();
@@ -338,6 +348,19 @@ async fn enviar_pregunta(
                                 let raw: Vec<f32> = muestras_audio.1.to_vec();
                                 let normalized = peak_normalize(&raw);
                                 let audio = trim_silence(&normalized);
+
+                                let total_duration_s = num_muestras as f64 / config.audio.sample_rate as f64;
+                                let phoneme_duration_s = total_duration_s / clean_tokens.len() as f64;
+
+                                let timeline: Vec<PhonemeTimelineEntry> = clean_tokens.iter().enumerate().map(|(i, t)| {
+                                    PhonemeTimelineEntry {
+                                        phoneme: t.clone(),
+                                        start: i as f64 * phoneme_duration_s,
+                                        end: (i + 1) as f64 * phoneme_duration_s,
+                                    }
+                                }).collect();
+
+                                let _ = app_handle.emit("tts:phonemes", &timeline);
 
                                 let buffer = rodio::buffer::SamplesBuffer::new(
                                     NonZero::new(1).unwrap(),
