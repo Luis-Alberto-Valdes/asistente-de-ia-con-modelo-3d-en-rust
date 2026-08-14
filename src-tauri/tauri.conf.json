@@ -41,7 +41,7 @@
     "active": true,
     "resources": [
       "./models/"
-    ],
+        ],
     "targets": "all",
     "icon": [
       "icons/32x32.png",

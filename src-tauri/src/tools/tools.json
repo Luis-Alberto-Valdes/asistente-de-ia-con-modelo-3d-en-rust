@@ -1,0 +1,16 @@
+[
+    {
+        "nombre": "abrir_carpeta",
+        "descripcion": "Abre una carpeta del sistema de archivos",
+        "params": [
+            { "nombre": "nombre", "tipo": "string", "obligatorio": true }
+        ]
+    },
+    {
+        "nombre": "buscar_web",
+        "descripcion": "Busca un termino en internet",
+        "params": [
+            { "nombre": "query", "tipo": "string", "obligatorio": true }
+        ]
+    }
+]

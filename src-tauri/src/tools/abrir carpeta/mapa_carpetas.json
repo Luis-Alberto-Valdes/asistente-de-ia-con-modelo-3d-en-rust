@@ -1,0 +1,84 @@
+{
+  "asistente": {
+    "ubicacion": "A:/Diseno web(Javascrit)/JUBILACION/asistente",
+    "subcarpetas": {
+      "src": {
+        "subcarpetas": {
+          "assets": {
+            "subcarpetas": {
+              "animaciones": {
+                "subcarpetas": {
+                  "idle": {},
+                  "lipsync": {},
+                  "waving": {}
+                }
+              }
+            }
+          },
+          "components": {
+            "subcarpetas": {
+              "asistente de ia": {
+                "subcarpetas": {
+                  "modelo": {}
+                }
+              },
+              "panel de configuracion": {
+                "subcarpetas": {
+                  "configuracion": {},
+                  "header": {},
+                  "permisos": {}
+                }
+              }
+            }
+          },
+          "ventanas": {
+            "subcarpetas": {
+              "asistente": {},
+              "panel de configuracion": {}
+            }
+          }
+        }
+      },
+      "src-tauri": {
+        "subcarpetas": {
+          "capabilities": {},
+          "gen": {
+            "subcarpetas": {
+              "schemas": {}
+            }
+          },
+          "icons": {},
+          "src": {
+            "subcarpetas": {
+              "modelos de IA": {
+                "subcarpetas": {
+                  "llama": {
+                    "subcarpetas": {
+                      "modelo": {}
+                    }
+                  },
+                  "piper": {
+                    "subcarpetas": {
+                      "modelo": {}
+                    }
+                  },
+                  "whisper": {
+                    "subcarpetas": {
+                      "modelo": {}
+                    }
+                  }
+                }
+              },
+              "tools": {
+                "subcarpetas": {
+                  "abrir carpeta": {},
+                  "busqueda web": {}
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

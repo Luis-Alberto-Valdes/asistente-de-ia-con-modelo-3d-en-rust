@@ -1,0 +1,10 @@
+{
+    "proyectos":{
+        "ubicacion":"A:\Diseno web(Javascrit)\JUBILACION\asistente",
+        "subcarpetas":{
+            "proyecto1":{"src","assest"},
+            "proyecto2": {"src", "assest"},
+            "proyecto3":{"src":{"modulos","carpeta"} , "assest"}
+        }
+    }
+}
