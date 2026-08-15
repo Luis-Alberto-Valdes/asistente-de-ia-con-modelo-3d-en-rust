@@ -16,7 +16,7 @@ struct Solicitud {
     texto: String,
     prompt_tools: String,
     guardar_historial: bool,
-    respuesta: tokio::sync::oneshot::Sender<Result<String, String>>,
+    respuesta: std::sync::mpsc::Sender<Result<String, String>>,
 }
 
 #[derive(Clone)]
@@ -67,7 +67,16 @@ fn trabajador_llm(
 ) {
     let mut historial: Vec<LlamaChatMessage> = Vec::new();
     while let Ok(solicitud) = rx.recv() {
-        let resultado = generar_y_guardar(model, ctx, &mut historial, &solicitud);
+        let resultado = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            generar_y_guardar(model, ctx, &mut historial, &solicitud)
+        })) {
+            Ok(r) => r,
+            Err(panico) => {
+                eprintln!("⚠️ La solicitud LLM falló con un pánico: {:?}", panico);
+                ctx.clear_kv_cache();
+                Err("El motor LLM falló internamente".to_string())
+            }
+        };
         let _ = solicitud.respuesta.send(resultado);
     }
 }
@@ -188,13 +197,13 @@ fn generar_y_guardar(
     Ok(texto_final)
 }
 
-pub async fn generar_respuesta(
+pub fn generar_respuesta(
     state: &LlamaState,
     texto: &str,
     prompt_tools: &str,
     guardar_historial: bool,
 ) -> Result<String, String> {
-    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    let (resp_tx, resp_rx) = std::sync::mpsc::channel();
     state
         .solicitudes
         .send(Solicitud {
@@ -205,6 +214,6 @@ pub async fn generar_respuesta(
         })
         .map_err(|_| "El motor LLM no está disponible".to_string())?;
     resp_rx
-        .await
+        .recv()
         .map_err(|_| "El motor LLM se cerró inesperadamente".to_string())?
 }

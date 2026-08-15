@@ -13,7 +13,7 @@ pub fn inicializar() -> std::result::Result<WhisperState, Box<dyn std::error::Er
     Ok(WhisperState { model, vad_model })
 }
 
-pub async fn procesar_audio(
+pub fn procesar_audio(
     estado: &WhisperState,
     muestras: Vec<f32>,
 ) -> std::result::Result<String, String> {

@@ -62,14 +62,13 @@ function App () {
         const arrayMuestras = Array.from(muestrasFloat32)
 
         try {
-          // 1. Pasamos el audio crudo de JS al backend de Yamabiko en la CPU de Rust
+          // 1. Encuela el audio crudo en el pipeline FIFO de Rust (whisper → LLM → piper)
+          //    El invoke responde cuando piper terminó de hablar la frase completa.
           const textoTranscrito = await invoke('procesar_audio_whisper', { muestras: arrayMuestras })
           setTranscripcion(textoTranscrito)
 
           if (textoTranscrito.trim().length > 0) {
-            setAsistenteEstado('Generando respuesta...')
-            // 2. Enviamos de forma automática el texto entendido al orquestador de Llama + Kokoro
-            await invoke('enviar_pregunta', { texto: textoTranscrito })
+            setAsistenteEstado('Listo para conversar')
           } else {
             setAsistenteEstado('Listo para conversar')
             setTranscripcion('No se entendió ninguna palabra. Inténtalo de nuevo.')
