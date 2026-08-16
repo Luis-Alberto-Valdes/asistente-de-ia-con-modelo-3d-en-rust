@@ -155,6 +155,10 @@ async fn main() {
     std::env::set_var("GGML_VULKAN", "1");
     println!("🔌 Interfaz de aceleración por hardware inyectada.");
 
+    std::panic::set_hook(Box::new(|info| {
+        log::error!("PANICO: {}", info);
+    }));
+
     let (estado_ia, cola_rx) = match inicializar_motores() {
         Ok((estado, rx)) => (Arc::new(Mutex::new(estado)), rx),
         Err(e) => {
@@ -178,6 +182,17 @@ async fn main() {
     println!("🔄 Abriendo Tauri...");
     let estado_worker = estado_ia.clone();
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .targets([
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
+                        file_name: Some("asistente.log".into()),
+                    }),
+                ])
+                .level(log::LevelFilter::Info)
+                .build(),
+        )
         .manage(estado_ia)
         .setup(move |app| {
             let handle = app.handle().clone();
