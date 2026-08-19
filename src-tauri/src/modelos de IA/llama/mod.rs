@@ -124,10 +124,6 @@ fn generar_y_guardar(
         tokens = tokenizar(model, &mensajes)?;
     }
 
-    if solicitud.guardar_historial {
-        historial.push(nuevo_mensaje("user", &solicitud.texto)?);
-    }
-
     if tokens.is_empty() {
         return Err("No se generaron tokens".into());
     }
@@ -156,6 +152,7 @@ fn generar_y_guardar(
 
     let mut generado = String::new();
     let mut pos = tokens.len() as i32;
+    let mut next_batch = LlamaBatch::new(1, 1);
 
     for _ in 0..MAX_TOKENS_GENERACION {
         let next = sampler.sample(ctx, -1);
@@ -163,7 +160,7 @@ fn generar_y_guardar(
             break;
         }
 
-        let mut next_batch = LlamaBatch::new(1, 1);
+        next_batch.clear();
         next_batch
             .add(next, pos, &[0], true)
             .map_err(|e| format!("Error agregando token: {:?}", e))?;
@@ -191,6 +188,7 @@ fn generar_y_guardar(
         .to_string();
 
     if solicitud.guardar_historial {
+        historial.push(nuevo_mensaje("user", &solicitud.texto)?);
         historial.push(nuevo_mensaje("assistant", &texto_final)?);
     }
 

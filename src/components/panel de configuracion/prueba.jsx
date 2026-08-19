@@ -59,6 +59,7 @@ function App () {
         const muestrasFloat32 = audioBuffer.getChannelData(0)
 
         // Convertimos el Float32Array en un Array indexado normal de JavaScript para Serde/Rust
+        // (Tauri 2.11 no serializa Float32Array como array JSON: lo envía como objeto con índices y serde falla)
         const arrayMuestras = Array.from(muestrasFloat32)
 
         try {

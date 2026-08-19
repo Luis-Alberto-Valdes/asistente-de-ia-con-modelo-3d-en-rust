@@ -58,7 +58,7 @@ fn trim_silence(audio: &[f32]) -> Vec<f32> {
     let last = non_silent.iter().rposition(|&x| x).unwrap_or(num_windows - 1);
 
     let start = (first * window).saturating_sub(4);
-    let end = ((last + 1) * window).min(audio.len()).saturating_add(4);
+    let end = ((last + 1) * window).saturating_add(4).min(audio.len());
 
     if end <= start || end - start < min_keep {
         return audio.to_vec();
