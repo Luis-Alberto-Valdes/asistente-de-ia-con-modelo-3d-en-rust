@@ -1,7 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::{Arc, Mutex};
-
 #[path = "modelos de IA/whisper/mod.rs"]
 mod whisper;
 #[path = "modelos de IA/piper/mod.rs"]
@@ -16,46 +14,26 @@ struct PeticionVoz {
     respuesta: tokio::sync::oneshot::Sender<Result<String, String>>,
 }
 
-struct AppState {
-    piper_engine: piper::PiperState,
-    llama_engine: llama::LlamaState,
-    whisper_engine: whisper::WhisperState,
-    cola_tx: tokio::sync::mpsc::UnboundedSender<PeticionVoz>,
+struct Motores {
+    piper: piper::PiperState,
+    llama: llama::LlamaState,
+    whisper: whisper::WhisperState,
 }
 
-fn inicializar_motores() -> std::result::Result<(AppState, tokio::sync::mpsc::UnboundedReceiver<PeticionVoz>), Box<dyn std::error::Error>> {
-    let piper_engine = piper::inicializar()?;
-    let llama_engine = llama::inicializar()?;
-    let whisper_engine = whisper::inicializar()?;
-
-    let (cola_tx, cola_rx) = tokio::sync::mpsc::unbounded_channel();
-
-    Ok((
-        AppState {
-            piper_engine,
-            llama_engine,
-            whisper_engine,
-            cola_tx,
-        },
-        cola_rx,
-    ))
+fn inicializar_motores() -> std::result::Result<Motores, Box<dyn std::error::Error>> {
+    Ok(Motores {
+        piper: piper::inicializar()?,
+        llama: llama::inicializar()?,
+        whisper: whisper::inicializar()?,
+    })
 }
 
 fn ejecutar_cola_voz(
-    estado: Arc<Mutex<AppState>>,
+    motores: Motores,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<PeticionVoz>,
     app_handle: tauri::AppHandle,
 ) {
-    let (tts_session, rodio_player, config) = {
-        let app_state = estado.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            app_state.piper_engine.session.clone(),
-            app_state.piper_engine.player.clone(),
-            app_state.piper_engine.config.clone(),
-        )
-    };
-
-    let encoder = match piper::construir_encoder(&config) {
+    let encoder = match piper::construir_encoder(&motores.piper.config) {
         Ok(e) => e,
         Err(err) => {
             eprintln!("{}", err);
@@ -65,13 +43,7 @@ fn ejecutar_cola_voz(
 
     while let Some(peticion) = rx.blocking_recv() {
         let resultado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let whisper_engine = estado
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .whisper_engine
-                .clone();
-
-            let texto = match whisper::procesar_audio(&whisper_engine, peticion.audio) {
+            let texto = match whisper::procesar_audio(&motores.whisper, peticion.audio) {
                 Ok(t) => t,
                 Err(e) => {
                     let _ = peticion.respuesta.send(Err(e));
@@ -85,13 +57,7 @@ fn ejecutar_cola_voz(
             }
 
             let prompt_tools = tools::construir_prompt_tools().unwrap_or_default();
-            let llama_engine = estado
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .llama_engine
-                .clone();
-
-            let respuesta = match llama::generar_respuesta(&llama_engine, &texto, &prompt_tools, true) {
+            let respuesta = match llama::generar_respuesta(&motores.llama, &texto, &prompt_tools, true) {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = peticion.respuesta.send(Err(e));
@@ -108,10 +74,17 @@ fn ejecutar_cola_voz(
                 respuesta
             };
 
-            if let Err(e) = piper::hablar(&encoder, &tts_session, &rodio_player, &config, &texto_tts, &app_handle) {
+            if let Err(e) = piper::hablar(
+                &encoder,
+                &motores.piper.session,
+                &motores.piper.player,
+                &motores.piper.config,
+                &texto_tts,
+                &app_handle,
+            ) {
                 eprintln!("{}", e);
             }
-            piper::esperar_fin_habla(&rodio_player);
+            piper::esperar_fin_habla(&motores.piper.player);
 
             let _ = peticion.respuesta.send(Ok(texto));
         }));
@@ -125,17 +98,11 @@ fn ejecutar_cola_voz(
 #[tauri::command]
 async fn procesar_audio_whisper(
     muestras: Vec<f32>,
-    state: tauri::State<'_, Arc<Mutex<AppState>>>,
+    cola_tx: tauri::State<'_, tokio::sync::mpsc::UnboundedSender<PeticionVoz>>,
 ) -> std::result::Result<String, String> {
     if muestras.is_empty() {
         return Err("El buffer de audio está vacío".to_string());
     }
-
-    let cola_tx = state
-        .lock()
-        .map_err(|_| "Error de concurrencia en el estado")?
-        .cola_tx
-        .clone();
 
     let (respuesta_tx, respuesta_rx) = tokio::sync::oneshot::channel();
     cola_tx
@@ -159,8 +126,8 @@ async fn main() {
         log::error!("PANICO: {}", info);
     }));
 
-    let (estado_ia, cola_rx) = match inicializar_motores() {
-        Ok((estado, rx)) => (Arc::new(Mutex::new(estado)), rx),
+    let motores = match inicializar_motores() {
+        Ok(m) => m,
         Err(e) => {
             eprintln!("❌ Error crítico al inicializar los modelos reales: {}", e);
             std::process::exit(1)
@@ -171,16 +138,16 @@ async fn main() {
 
     // Autodiagnóstico: prueba rápida del LLM
     {
-        let llama_engine = estado_ia.lock().unwrap().llama_engine.clone();
         let test_input = "Escribe una frase corta en español.";
-        match llama::generar_respuesta(&llama_engine, test_input, "", false) {
+        match llama::generar_respuesta(&motores.llama, test_input, "", false) {
             Ok(resp) => println!("✅ LLM responde: \"{}\"", resp),
             Err(e) => eprintln!("❌ Error en LLM: {}", e),
         }
     }
 
+    let (cola_tx, cola_rx) = tokio::sync::mpsc::unbounded_channel();
+
     println!("🔄 Abriendo Tauri...");
-    let estado_worker = estado_ia.clone();
     tauri::Builder::default()
         .plugin(
             tauri_plugin_log::Builder::new()
@@ -193,12 +160,12 @@ async fn main() {
                 .level(log::LevelFilter::Info)
                 .build(),
         )
-        .manage(estado_ia)
+        .manage(cola_tx)
         .setup(move |app| {
             let handle = app.handle().clone();
             std::thread::Builder::new()
                 .name("cola-voz".into())
-                .spawn(move || ejecutar_cola_voz(estado_worker, cola_rx, handle))
+                .spawn(move || ejecutar_cola_voz(motores, cola_rx, handle))
                 .expect("No se pudo lanzar el worker de la cola de voz");
             Ok(())
         })

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::num::NonZero;
 use ort::session::Session;
 use ort::ep::ExecutionProviderDispatch;
-use rodio::stream::DeviceSinkBuilder;
+use rodio::stream::{DeviceSinkBuilder, MixerDeviceSink};
 use rodio::Player;
 use serde::{Deserialize, Serialize};
 use piper_plus_g2p::{PhonemizerRegistry, PiperEncoder, UnknownTokenMode};
@@ -82,6 +82,7 @@ pub fn cargar_config() -> std::result::Result<PiperConfig, Box<dyn std::error::E
 
 pub struct PiperState {
     pub session: Arc<Mutex<Session>>,
+    pub _sink: MixerDeviceSink,
     pub player: Arc<Player>,
     pub config: PiperConfig,
 }
@@ -100,11 +101,11 @@ pub fn inicializar() -> std::result::Result<PiperState, Box<dyn std::error::Erro
     let rodio_sink_handle = DeviceSinkBuilder::open_default_sink()
         .map_err(|e| format!("Error al abrir dispositivo de audio: {}", e))?;
     let rodio_player = Player::connect_new(rodio_sink_handle.mixer());
-    Box::leak(Box::new(rodio_sink_handle));
 
     println!("✨ Piper-Plus listo. Sample rate: {} Hz", config.audio.sample_rate);
     Ok(PiperState {
         session: Arc::new(Mutex::new(tts_session)),
+        _sink: rodio_sink_handle,
         player: Arc::new(rodio_player),
         config,
     })

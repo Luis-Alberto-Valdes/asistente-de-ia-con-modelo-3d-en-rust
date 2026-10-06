@@ -106,22 +106,36 @@ fn generar_y_guardar(
         solicitud.prompt_tools
     );
 
-    let construir_mensajes = |hist: &[LlamaChatMessage]| -> Result<Vec<LlamaChatMessage>, String> {
+    let construir_mensajes = |hist: &[LlamaChatMessage], texto_usuario: &str| -> Result<Vec<LlamaChatMessage>, String> {
         let mut msgs: Vec<LlamaChatMessage> = Vec::with_capacity(hist.len() + 2);
         msgs.push(nuevo_mensaje("system", &system_prompt)?);
         msgs.extend(hist.iter().cloned());
-        msgs.push(nuevo_mensaje("user", &solicitud.texto)?);
+        msgs.push(nuevo_mensaje("user", texto_usuario)?);
         Ok(msgs)
     };
 
-    let mut mensajes = construir_mensajes(historial)?;
+    let mut mensajes = construir_mensajes(historial, &solicitud.texto)?;
     let mut tokens = tokenizar(model, &mensajes)?;
 
     while tokens.len() > PRESUPUESTO_PROMPT && historial.len() >= 2 {
         historial.remove(0);
         historial.remove(0);
-        mensajes = construir_mensajes(historial)?;
+        mensajes = construir_mensajes(historial, &solicitud.texto)?;
         tokens = tokenizar(model, &mensajes)?;
+    }
+
+    if tokens.len() > PRESUPUESTO_PROMPT {
+        let marcador = " … [mensaje recortado]";
+        let mut texto_usuario = solicitud.texto.clone();
+        while tokens.len() > PRESUPUESTO_PROMPT {
+            let longitud = texto_usuario.chars().count();
+            if longitud <= 1 {
+                return Err("El mensaje es demasiado largo incluso recortado".into());
+            }
+            texto_usuario = texto_usuario.chars().take(longitud / 2).collect();
+            mensajes = construir_mensajes(historial, &format!("{}{}", texto_usuario, marcador))?;
+            tokens = tokenizar(model, &mensajes)?;
+        }
     }
 
     if tokens.is_empty() {
